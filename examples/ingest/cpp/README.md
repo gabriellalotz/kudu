@@ -7,8 +7,13 @@ This is a high-performance C++ program that uses the native Apache Kudu C++ clie
 - Connects to a Kudu cluster through `--master`, `KUDU_MASTER`, or `localhost:7051`
 - Creates a table with a predefined schema (if not exists)
 - Reads data from TSV file
-- Batch inserts with `AUTO_FLUSH_BACKGROUND` session mode
-- Performance timing
+- Batch inserts with `AUTO_FLUSH_BACKGROUND` session mode (or `MANUAL_FLUSH`
+  with `--flush-mode manual`)
+- Configurable flush interval, mutation buffer size, and writer threads
+- Multi-threaded ingestion by splitting the input file
+- Dry-run mode for parse-only benchmarking
+- JSON summary output (including per-flush latencies in manual flush mode)
+- Performance timing and metrics
 - Comprehensive error handling and reporting
 - Supports large datasets with efficient buffering and optional quiet output
 
@@ -245,6 +250,10 @@ error and exit non-zero.
 
 ```bash
 ./kudu_insert <path_to_tsv_file> [--master <host:port>] [--quiet]
+./kudu_insert <path_to_tsv_file> --master <host:port> --metrics-port <port>
+./kudu_insert <path_to_tsv_file> --buffer-size-mb 100 --num-threads 4
+./kudu_insert <path_to_tsv_file> --flush-mode manual --flush-interval 10000
+./kudu_insert <path_to_tsv_file> --dry-run --num-threads 4
 ./kudu_insert --help
 ```
 
@@ -260,11 +269,28 @@ error and exit non-zero.
 # Suppressing non-essential progress/info output
 ./kudu_insert data.tsv --quiet
 
+# Using flags for master address and metrics port
+./kudu_insert data.tsv --master 192.168.1.100:7051 --metrics-port 8080
+
 # With absolute path
 ./kudu_insert /path/to/your/data.tsv
 ```
 
 Master address precedence is: `--master` > `KUDU_MASTER` > `localhost:7051`.
+
+### Metrics endpoint
+
+By default, the ingest process exposes Prometheus metrics at
+`http://localhost:8080/metrics`. Override the port with `--metrics-port` or
+`KUDU_INGEST_METRICS_PORT`. Set the port to `0` to disable metrics.
+
+To persist a metrics summary, use `--metrics-output /path/to/metrics.json` (or
+`KUDU_INGEST_METRICS_OUTPUT`). To keep the metrics endpoint alive after ingest,
+use `--metrics-keepalive-seconds <n>` or `--metrics-keepalive`.
+
+To push metrics to a Prometheus Pushgateway, set `--metrics-push-gateway
+<host:port>` (or `KUDU_INGEST_METRICS_PUSH_GATEWAY`). Override the job name with
+`--metrics-push-job`.
 
 ## TSV File Format
 

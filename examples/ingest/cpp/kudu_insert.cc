@@ -18,21 +18,33 @@
 #include <getopt.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <streambuf>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <kudu/client/client.h>
 #include <kudu/client/write_op.h>
 #include <kudu/common/partial_row.h>
 #include <kudu/util/slice.h>
+#include <prometheus/counter.h>
+#include <prometheus/exposer.h>
+#include <prometheus/gauge.h>
+#include <prometheus/gateway.h>
+#include <prometheus/registry.h>
 
 #include "column_spec.h"
 
@@ -69,13 +81,45 @@ namespace {
 
 const auto kTableName = "default.hits";
 constexpr int kNumReplicas = 3;
-const auto kMasterEnvVar = "KUDU_MASTER";
 constexpr size_t kExpectedFieldCount = ingest_schema::kColumns.size();
+constexpr int64_t kProgressInterval = 10000;
+
+constexpr int kDefaultMetricsPort = 8080;
+const auto kDefaultMetricsPushJob = "kudu_ingest";
+const auto kMasterEnvVar = "KUDU_MASTER";
+const auto kMetricsEnvVar = "KUDU_INGEST_METRICS_PORT";
+const auto kMetricsOutputEnvVar = "KUDU_INGEST_METRICS_OUTPUT";
+const auto kMetricsKeepaliveEnvVar = "KUDU_INGEST_METRICS_KEEPALIVE_SECONDS";
+const auto kMetricsPushGatewayEnvVar = "KUDU_INGEST_METRICS_PUSH_GATEWAY";
+const auto kMetricsPushJobEnvVar = "KUDU_INGEST_METRICS_PUSH_JOB";
+const auto kRunIdEnvVar = "KUDU_INGEST_RUN_ID";
+
+enum class FlushMode {
+  kBackground,
+  kManual,
+};
+
+const char* FlushModeName(const FlushMode mode) {
+  return mode == FlushMode::kManual ? "manual" : "background";
+}
 
 struct AppConfig {
   string file_path;
   string master_address;
   bool quiet = false;
+  int metrics_port = kDefaultMetricsPort;
+  string metrics_output_path;
+  int metrics_keepalive_seconds = 0;
+  bool metrics_keepalive_forever = false;
+  string metrics_push_gateway;
+  string metrics_push_job = kDefaultMetricsPushJob;
+  string run_id = "default";
+  FlushMode flush_mode = FlushMode::kBackground;
+  // Only used with --flush-mode manual.
+  int64_t flush_interval = 10000;
+  int buffer_size_mb = 100;
+  int num_threads = 1;
+  bool dry_run = false;
 };
 
 AppConfig g_config;
@@ -97,71 +141,25 @@ struct IngestResult {
   int64_t rows_read = 0;
   int64_t rows_inserted = 0;
   int64_t error_count = 0;
+  vector<double> flush_latencies_ms;
 };
 
-string GetEnvOrDefault(const char* name, const string& default_value) {
-  const char* raw_value = getenv(name);
-  if (raw_value == nullptr || raw_value[0] == '\0') {
-    return default_value;
-  }
-  return string(raw_value);
-}
+struct IngestMetrics {
+  std::shared_ptr<prometheus::Registry> registry;
+  unique_ptr<prometheus::Exposer> exposer;
+  unique_ptr<prometheus::Gateway> gateway;
+  prometheus::Counter* rows_read = nullptr;
+  prometheus::Counter* rows_inserted = nullptr;
+  prometheus::Counter* error_count = nullptr;
+  prometheus::Gauge* elapsed_seconds = nullptr;
+  prometheus::Gauge* rows_per_second = nullptr;
+};
 
-void PrintUsage(const char* binary) {
-  cerr << "Usage: " << binary << " <tsv_file_path>"
-       << " [--master <host:port>] [--quiet]" << "\n";
-  cerr << "  tsv_file_path   - Path to the TSV file to ingest" << "\n";
-  cerr << "  --master        - Kudu master address (default: localhost:7051"
-       << " or $KUDU_MASTER)" << "\n";
-  cerr << "  --quiet         - Suppress non-essential progress/info logging" << "\n";
-}
-
-bool ParseArgs(const int argc,
-               char* argv[],
-               AppConfig* config,
-               bool* help_requested) {
-  *help_requested = false;
-
-  config->master_address = GetEnvOrDefault(kMasterEnvVar, "localhost:7051");
-
-  optind = 1;
-  opterr = 0;
-  static constexpr option kLongOptions[] = {
-      {"help", no_argument, nullptr, 'h'},
-      {"master", required_argument, nullptr, 'm'},
-      {"quiet", no_argument, nullptr, 'q'},
-      {nullptr, 0, nullptr, 0},
-  };
-
-  int option_index = 0;
-  int opt = 0;
-  while ((opt = getopt_long(argc, argv, "hmq", kLongOptions, &option_index)) != -1) {
-    switch (opt) {
-      case 'h':
-        *help_requested = true;
-        return true;
-      case 'm':
-        config->master_address = optarg;
-        break;
-      case 'q':
-        config->quiet = true;
-        break;
-      default:
-        return false;
-    }
-  }
-
-  if (optind >= argc) {
-    return false;
-  }
-  config->file_path = argv[optind++];
-
-  if (optind != argc) {
-    return false;
-  }
-
-  return true;
-}
+struct FileSegment {
+  std::streamoff start_offset = 0;
+  std::streamoff end_offset = 0;
+  bool is_last = false;
+};
 
 // Removes leading and trailing ASCII whitespace before parsing TSV scalar values.
 string_view TrimAsciiWhitespace(const string_view input) {
@@ -193,6 +191,235 @@ Status ParseIntegral(const string_view str, const char* type_name, IntType* out)
   }
   *out = parsed;
   return Status::OK();
+}
+
+string GetEnvOrDefault(const char* name, const string& default_value) {
+  const char* raw_value = getenv(name);
+  if (raw_value == nullptr || raw_value[0] == '\0') {
+    return default_value;
+  }
+  return string(raw_value);
+}
+
+// A bad value is an error rather than a silent fallback to the default, so a
+// typo doesn't quietly change what a benchmark run measures.
+bool GetEnvOrDefaultInt(const char* name, const int default_value, int* out) {
+  const char* raw_value = getenv(name);
+  if (raw_value == nullptr || raw_value[0] == '\0') {
+    *out = default_value;
+    return true;
+  }
+  if (!ParseIntegral<int>(raw_value, "int", out).ok()) {
+    cerr << "Invalid value for $" << name << ": " << raw_value << "\n";
+    return false;
+  }
+  return true;
+}
+
+void ParseGatewayEndpoint(const string& endpoint, string* host, string* port) {
+  string_view value = endpoint;
+  for (const string_view prefix : {"http://", "https://"}) {
+    if (value.substr(0, prefix.size()) == prefix) {
+      value.remove_prefix(prefix.size());
+      break;
+    }
+  }
+
+  *host = string(value);
+  *port = "9091";
+  const size_t colon = value.rfind(':');
+  if (colon != string_view::npos && colon > 0 && colon + 1 < value.size()) {
+    *host = string(value.substr(0, colon));
+    *port = string(value.substr(colon + 1));
+  }
+}
+
+void PrintUsage(const char* binary) {
+  cerr << "Usage: " << binary << " <tsv_file_path> [options]\n"
+       << "  tsv_file_path                 Path to the TSV file to ingest\n"
+       << "  --master <host:port>          Kudu master address (default: localhost:7051"
+       << " or $KUDU_MASTER)\n"
+       << "  --quiet                       Suppress non-essential progress/info logging\n"
+       << "  --flush-mode <mode>           background (AUTO_FLUSH_BACKGROUND, default)"
+       << " or manual (MANUAL_FLUSH)\n"
+       << "  --flush-interval <rows>       Rows between flushes in manual mode"
+       << " (default: 10000)\n"
+       << "  --buffer-size-mb <mb>         Mutation buffer size per session"
+       << " (default: 100)\n"
+       << "  --num-threads <n>             Parallel writer threads, each with its own"
+       << " session (default: 1)\n"
+       << "  --dry-run                     Parse the TSV without writing to Kudu\n"
+       << "  --run-id <id>                 Label to identify a benchmark run"
+       << " (default: $KUDU_INGEST_RUN_ID or default)\n"
+       << "  --metrics-port <port>         Port for the /metrics endpoint, 0 disables it"
+       << " (default: " << kDefaultMetricsPort << " or $KUDU_INGEST_METRICS_PORT)\n"
+       << "  --metrics-output <path>       Write a JSON summary to a file"
+       << " (default: $KUDU_INGEST_METRICS_OUTPUT)\n"
+       << "  --metrics-push-gateway <host:port>\n"
+       << "                                Pushgateway address"
+       << " (default: $KUDU_INGEST_METRICS_PUSH_GATEWAY)\n"
+       << "  --metrics-push-job <name>     Pushgateway job name (default: "
+       << kDefaultMetricsPushJob << " or $KUDU_INGEST_METRICS_PUSH_JOB)\n"
+       << "  --metrics-keepalive-seconds <n>\n"
+       << "                                Keep the metrics endpoint up after ingest"
+       << " (default: $KUDU_INGEST_METRICS_KEEPALIVE_SECONDS)\n"
+       << "  --metrics-keepalive           Keep the metrics endpoint up indefinitely\n"
+       << "  --help                        Show this help\n";
+}
+
+bool ParseArgs(const int argc,
+               char* argv[],
+               AppConfig* config,
+               bool* help_requested) {
+  *help_requested = false;
+
+  config->master_address = GetEnvOrDefault(kMasterEnvVar, "localhost:7051");
+  config->metrics_output_path = GetEnvOrDefault(kMetricsOutputEnvVar, "");
+  config->metrics_push_gateway = GetEnvOrDefault(kMetricsPushGatewayEnvVar, "");
+  config->metrics_push_job = GetEnvOrDefault(kMetricsPushJobEnvVar, kDefaultMetricsPushJob);
+  config->run_id = GetEnvOrDefault(kRunIdEnvVar, "default");
+  if (!GetEnvOrDefaultInt(kMetricsEnvVar, kDefaultMetricsPort, &config->metrics_port) ||
+      !GetEnvOrDefaultInt(kMetricsKeepaliveEnvVar, 0, &config->metrics_keepalive_seconds)) {
+    return false;
+  }
+
+  enum LongOnlyOption {
+    kMaster = 256,
+    kMetricsPort,
+    kMetricsOutput,
+    kMetricsKeepalive,
+    kMetricsKeepaliveSeconds,
+    kMetricsPushGateway,
+    kMetricsPushJob,
+    kRunId,
+    kFlushMode,
+    kFlushInterval,
+    kBufferSizeMb,
+    kNumThreads,
+    kDryRun,
+  };
+
+  optind = 1;
+  opterr = 0;
+  static constexpr option kLongOptions[] = {
+      {"help", no_argument, nullptr, 'h'},
+      {"quiet", no_argument, nullptr, 'q'},
+      {"master", required_argument, nullptr, kMaster},
+      {"metrics-port", required_argument, nullptr, kMetricsPort},
+      {"metrics-output", required_argument, nullptr, kMetricsOutput},
+      {"metrics-keepalive", no_argument, nullptr, kMetricsKeepalive},
+      {"metrics-keepalive-forever", no_argument, nullptr, kMetricsKeepalive},
+      {"metrics-keepalive-seconds", required_argument, nullptr, kMetricsKeepaliveSeconds},
+      {"metrics-push-gateway", required_argument, nullptr, kMetricsPushGateway},
+      {"metrics-push-job", required_argument, nullptr, kMetricsPushJob},
+      {"run-id", required_argument, nullptr, kRunId},
+      {"flush-mode", required_argument, nullptr, kFlushMode},
+      {"flush-interval", required_argument, nullptr, kFlushInterval},
+      {"buffer-size-mb", required_argument, nullptr, kBufferSizeMb},
+      {"num-threads", required_argument, nullptr, kNumThreads},
+      {"dry-run", no_argument, nullptr, kDryRun},
+      {nullptr, 0, nullptr, 0},
+  };
+
+  const auto parse_int = [](const char* name, int* out) {
+    if (!ParseIntegral<int>(optarg, "int", out).ok()) {
+      cerr << "Invalid value for --" << name << ": " << optarg << "\n";
+      return false;
+    }
+    return true;
+  };
+
+  int option_index = 0;
+  int opt = 0;
+  while ((opt = getopt_long(argc, argv, "hq", kLongOptions, &option_index)) != -1) {
+    switch (opt) {
+      case 'h':
+        *help_requested = true;
+        return true;
+      case 'q':
+        config->quiet = true;
+        break;
+      case kMaster:
+        config->master_address = optarg;
+        break;
+      case kMetricsPort:
+        if (!parse_int("metrics-port", &config->metrics_port)) return false;
+        break;
+      case kMetricsOutput:
+        config->metrics_output_path = optarg;
+        break;
+      case kMetricsKeepalive:
+        config->metrics_keepalive_forever = true;
+        break;
+      case kMetricsKeepaliveSeconds:
+        if (!parse_int("metrics-keepalive-seconds", &config->metrics_keepalive_seconds)) {
+          return false;
+        }
+        break;
+      case kMetricsPushGateway:
+        config->metrics_push_gateway = optarg;
+        break;
+      case kMetricsPushJob:
+        config->metrics_push_job = optarg;
+        break;
+      case kRunId:
+        config->run_id = optarg;
+        break;
+      case kFlushMode:
+        if (string_view(optarg) == "background") {
+          config->flush_mode = FlushMode::kBackground;
+        } else if (string_view(optarg) == "manual") {
+          config->flush_mode = FlushMode::kManual;
+        } else {
+          cerr << "Invalid value for --flush-mode: " << optarg
+               << " (expected background or manual)\n";
+          return false;
+        }
+        break;
+      case kFlushInterval:
+        if (!ParseIntegral<int64_t>(optarg, "int64", &config->flush_interval).ok()) {
+          cerr << "Invalid value for --flush-interval: " << optarg << "\n";
+          return false;
+        }
+        break;
+      case kBufferSizeMb:
+        if (!parse_int("buffer-size-mb", &config->buffer_size_mb)) return false;
+        break;
+      case kNumThreads:
+        if (!parse_int("num-threads", &config->num_threads)) return false;
+        break;
+      case kDryRun:
+        config->dry_run = true;
+        break;
+      default:
+        cerr << "Unknown option or missing value: " << argv[optind - 1] << "\n";
+        return false;
+    }
+  }
+
+  if (optind >= argc) {
+    return false;
+  }
+  config->file_path = argv[optind++];
+
+  if (optind != argc) {
+    cerr << "Unexpected argument: " << argv[optind] << "\n";
+    return false;
+  }
+
+  if (config->flush_interval < 0) {
+    cerr << "--flush-interval must be >= 0\n";
+    return false;
+  }
+  if (config->buffer_size_mb < 1) {
+    cerr << "--buffer-size-mb must be >= 1\n";
+    return false;
+  }
+  if (config->num_threads < 1) {
+    cerr << "--num-threads must be >= 1\n";
+    return false;
+  }
+  return true;
 }
 
 // Split a line by tab character into a reusable fixed-size field buffer.
@@ -368,129 +595,411 @@ Status CreateTable(const shared_ptr<KuduClient>& client) {
   return Status::OK();
 }
 
-// Insert data from TSV file into the table
-Status InsertDataFromFile(const shared_ptr<KuduClient>& client,
-                          const string& file_path,
-                          IngestResult& result) {
-  ostream& out = VerboseStream();
-  out << "\nReading data from file: " << file_path << '\n';
+Status StartMetrics(const AppConfig& config, unique_ptr<IngestMetrics>* out) {
+  out->reset();
+  if (config.metrics_port <= 0 && config.metrics_push_gateway.empty()) {
+    return Status::OK();
+  }
 
-  // Open the file
-  ifstream infile(file_path);
+  auto metrics = std::make_unique<IngestMetrics>();
+  metrics->registry = std::make_shared<prometheus::Registry>();
+  // prometheus-cpp throws if the port is already taken. Report it like any
+  // other startup error instead of crashing.
+  try {
+    if (config.metrics_port > 0) {
+      metrics->exposer = std::make_unique<prometheus::Exposer>(
+          "0.0.0.0:" + std::to_string(config.metrics_port));
+      metrics->exposer->RegisterCollectable(metrics->registry);
+    }
+    if (!config.metrics_push_gateway.empty()) {
+      string gateway_host;
+      string gateway_port;
+      ParseGatewayEndpoint(config.metrics_push_gateway, &gateway_host, &gateway_port);
+      metrics->gateway = std::make_unique<prometheus::Gateway>(
+          gateway_host, gateway_port, config.metrics_push_job,
+          prometheus::Labels{}, "", "", std::chrono::seconds(10));
+      metrics->gateway->RegisterCollectable(metrics->registry);
+    }
+  } catch (const std::exception& e) {
+    return Status::RuntimeError("failed to start metrics", e.what());
+  }
+
+  const prometheus::Labels labels = {
+      {"run_id", config.run_id},
+      {"threads", std::to_string(config.num_threads)},
+      {"flush_mode", FlushModeName(config.flush_mode)},
+      {"flush_interval", std::to_string(config.flush_interval)},
+      {"buffer_size_mb", std::to_string(config.buffer_size_mb)},
+      {"dry_run", config.dry_run ? "true" : "false"},
+  };
+
+  metrics->rows_read = &prometheus::BuildCounter()
+                            .Name("kudu_ingest_rows_read")
+                            .Help("Rows read from TSV")
+                            .Register(*metrics->registry)
+                            .Add(labels);
+  metrics->rows_inserted = &prometheus::BuildCounter()
+                                .Name("kudu_ingest_rows_inserted")
+                                .Help("Rows successfully inserted")
+                                .Register(*metrics->registry)
+                                .Add(labels);
+  metrics->error_count = &prometheus::BuildCounter()
+                              .Name("kudu_ingest_error_count")
+                              .Help("Total error count")
+                              .Register(*metrics->registry)
+                              .Add(labels);
+  metrics->elapsed_seconds = &prometheus::BuildGauge()
+                                  .Name("kudu_ingest_elapsed_seconds")
+                                  .Help("Elapsed seconds for ingest")
+                                  .Register(*metrics->registry)
+                                  .Add(labels);
+  metrics->rows_per_second = &prometheus::BuildGauge()
+                                  .Name("kudu_ingest_rows_per_second")
+                                  .Help("Rows per second")
+                                  .Register(*metrics->registry)
+                                  .Add(labels);
+
+  *out = std::move(metrics);
+  return Status::OK();
+}
+
+string BuildJsonSummary(const IngestResult& result,
+                        const double elapsed_seconds,
+                        const double rows_per_second,
+                        const bool include_rows_read) {
+  std::ostringstream out;
+  out << std::setprecision(6);
+  out << "{";
+  if (include_rows_read) {
+    out << "\"rows_read\":" << result.rows_read << ",";
+  }
+  out << "\"rows_inserted\":" << result.rows_inserted << ","
+      << "\"elapsed_seconds\":" << elapsed_seconds << ","
+      << "\"rows_per_second\":" << rows_per_second << ","
+      << "\"error_count\":" << result.error_count
+      << ",\"flush_latencies_ms\":[";
+  for (size_t i = 0; i < result.flush_latencies_ms.size(); ++i) {
+    if (i > 0) {
+      out << ",";
+    }
+    out << result.flush_latencies_ms[i];
+  }
+  out << "]}";
+  return out.str();
+}
+
+void WriteMetricsSummary(const string& path,
+                         const IngestResult& result,
+                         const double elapsed_seconds,
+                         const double rows_per_second) {
+  if (path.empty()) {
+    return;
+  }
+  std::ofstream out(path);
+  if (!out.is_open()) {
+    cerr << "Failed to write metrics summary to " << path << "\n";
+    return;
+  }
+  out << BuildJsonSummary(result, elapsed_seconds, rows_per_second, true) << "\n";
+}
+
+void PushMetrics(IngestMetrics* metrics, const AppConfig& config) {
+  if (!metrics || !metrics->gateway) {
+    return;
+  }
+  const int status_code = metrics->gateway->Push();
+  if (status_code < 100 || status_code >= 400) {
+    cerr << "Failed to push metrics to " << config.metrics_push_gateway
+         << " (status=" << status_code << ")\n";
+  }
+}
+
+void KeepMetricsAlive(const AppConfig& config) {
+  if (config.metrics_keepalive_forever) {
+    VerboseStream() << "Keeping metrics endpoint alive indefinitely...\n" << std::flush;
+    while (true) {
+      std::this_thread::sleep_for(std::chrono::seconds(60));
+    }
+  }
+  if (config.metrics_keepalive_seconds > 0) {
+    VerboseStream() << "Keeping metrics endpoint alive for "
+                    << config.metrics_keepalive_seconds << " seconds...\n" << std::flush;
+    std::this_thread::sleep_for(std::chrono::seconds(config.metrics_keepalive_seconds));
+  }
+}
+
+// Splits the file into byte ranges, one per thread. The reader aligns each
+// range to line boundaries.
+Status BuildFileSegments(const string& file_path,
+                         const int num_threads,
+                         vector<FileSegment>* segments) {
+  ifstream infile(file_path, std::ios::binary | std::ios::ate);
   if (!infile.is_open()) {
     return Status::IOError("Failed to open file: " + file_path);
   }
+  const std::streamoff file_size = infile.tellg();
+  if (file_size < 0) {
+    return Status::IOError("Failed to stat file: " + file_path);
+  }
 
-  // Open the table
+  int thread_count = std::max(1, num_threads);
+  if (file_size / thread_count == 0) {
+    thread_count = 1;
+  }
+  const std::streamoff segment_size = file_size / thread_count;
+  segments->clear();
+  segments->reserve(thread_count);
+
+  std::streamoff start = 0;
+  for (int i = 0; i < thread_count; ++i) {
+    const bool is_last = i == thread_count - 1;
+    const std::streamoff end = is_last ? file_size : start + segment_size;
+    segments->push_back({start, end, is_last});
+    start = end;
+  }
+  return Status::OK();
+}
+
+Status TimedFlush(KuduSession* session, vector<double>* latencies_ms) {
+  const auto start_time = std::chrono::steady_clock::now();
+  KUDU_RETURN_NOT_OK(session->Flush());
+  const std::chrono::duration<double, std::milli> elapsed =
+      std::chrono::steady_clock::now() - start_time;
+  latencies_ms->push_back(elapsed.count());
+  return Status::OK();
+}
+
+// Reads the lines that start inside 'segment' and writes them through a
+// session of its own. In dry-run mode rows are still parsed into a
+// KuduPartialRow so the parsing cost stays comparable to a real run.
+Status InsertSegmentFromFile(const shared_ptr<KuduClient>& client,
+                             const AppConfig& config,
+                             const FileSegment& segment,
+                             const string& log_prefix,
+                             IngestMetrics* metrics,
+                             IngestResult* result) {
+  ostream& out = VerboseStream();
+  ifstream infile(config.file_path, std::ios::binary);
+  if (!infile.is_open()) {
+    return Status::IOError("Failed to open file: " + config.file_path);
+  }
+
+  // A line that straddles the segment start belongs to the previous segment.
+  if (segment.start_offset > 0) {
+    infile.seekg(segment.start_offset - 1);
+    char previous = '\0';
+    infile.get(previous);
+    if (previous != '\n') {
+      string discard;
+      getline(infile, discard);
+    }
+  }
+
   shared_ptr<KuduTable> table;
-  KUDU_RETURN_NOT_OK(client->OpenTable(kTableName, &table));
+  shared_ptr<KuduSession> session;
+  KuduSchema dry_run_schema;
+  unique_ptr<KuduPartialRow> dry_run_row;
   array<int, kExpectedFieldCount> column_index_map;
-  KUDU_RETURN_NOT_OK(BuildColumnIndexMap(table->schema(), &column_index_map));
+  if (config.dry_run) {
+    KUDU_RETURN_NOT_OK(CreateSchema(&dry_run_schema));
+    KUDU_RETURN_NOT_OK(BuildColumnIndexMap(dry_run_schema, &column_index_map));
+    dry_run_row.reset(dry_run_schema.NewRow());
+  } else {
+    KUDU_RETURN_NOT_OK(client->OpenTable(kTableName, &table));
+    KUDU_RETURN_NOT_OK(BuildColumnIndexMap(table->schema(), &column_index_map));
+    session = client->NewSession();
+    KUDU_RETURN_NOT_OK(session->SetFlushMode(config.flush_mode == FlushMode::kManual
+                                                 ? KuduSession::MANUAL_FLUSH
+                                                 : KuduSession::AUTO_FLUSH_BACKGROUND));
+    KUDU_RETURN_NOT_OK(session->SetMutationBufferSpace(
+        static_cast<size_t>(config.buffer_size_mb) * 1024 * 1024));
+    session->SetTimeoutMillis(60000);
+  }
 
-  // Create a session
-  shared_ptr<KuduSession> session = client->NewSession();
-
-  // Use background flushing to avoid explicit flush-pressure management.
-  KUDU_RETURN_NOT_OK(session->SetFlushMode(KuduSession::AUTO_FLUSH_BACKGROUND));
-
-  // Set mutation buffer size
-  KUDU_RETURN_NOT_OK(session->SetMutationBufferSpace(100 * 1024 * 1024));  // 100MB
-
-  // Set timeout
-  session->SetTimeoutMillis(60000);  // 60 seconds
-
+  const bool manual_flush = !config.dry_run && config.flush_mode == FlushMode::kManual;
   string line;
   int64_t rows_read = 0;
   int64_t rows_inserted = 0;
   int64_t error_count = 0;
-  constexpr int64_t kProgressInterval = 10000;
+  int64_t rows_since_flush = 0;
   array<string_view, kExpectedFieldCount> fields;
 
-  out << "Inserting data...\n";
+  // Prometheus counters are updated in batches. They're shared by all
+  // threads, and updating them per row costs more than the work we measure.
+  int64_t reported_read = 0;
+  int64_t reported_inserted = 0;
+  int64_t reported_errors = 0;
+  const auto report_metrics = [&]() {
+    if (metrics == nullptr) {
+      return;
+    }
+    // A counter can't go down; Increment() ignores negative values.
+    metrics->rows_read->Increment(static_cast<double>(rows_read - reported_read));
+    metrics->rows_inserted->Increment(static_cast<double>(rows_inserted - reported_inserted));
+    metrics->error_count->Increment(static_cast<double>(error_count - reported_errors));
+    reported_read = rows_read;
+    reported_inserted = rows_inserted;
+    reported_errors = error_count;
+  };
 
   while (getline(infile, line)) {
-    if (line.empty()) continue;
-    rows_read++;
-
-    const size_t field_count = SplitByTab(line, &fields);
-
-    // Expected column count from descriptor table.
-    if (field_count != kExpectedFieldCount) {
-      cerr << "Warning: Line " << rows_read
-           << " has " << field_count << " fields, expected "
-           << kExpectedFieldCount << ". Skipping."
-           << "\n";
-      error_count++;
-      continue;
-    }
-
-    unique_ptr<KuduInsert> insert(table->NewInsert());
-    KuduPartialRow* row = insert->mutable_row();
-    Status row_status = PopulateRow(fields, column_index_map, row);
-    if (!row_status.ok()) {
-      cerr << "Error parsing row " << rows_read << ": "
-           << row_status.ToString() << "\n";
-      error_count++;
-      continue;
-    }
-
-    Status s = session->Apply(insert.release());
-    if (!s.ok()) {
-      cerr << "Error applying insert for row " << rows_read << ": "
-           << s.ToString() << "\n";
-      error_count++;
-      continue;
-    }
-
-    rows_inserted++;
-
-    // Progress logging without forcing synchronous flushes.
-    if (rows_inserted % kProgressInterval == 0) {
-      out << "Processed " << rows_inserted << " rows...\n";
-    }
-  }
-
-  // Ensure all pending operations are finished before checking errors.
-  KUDU_RETURN_NOT_OK(session->Flush());
-
-  infile.close();
-
-  // Check for errors
-  if (session->CountPendingErrors() > 0) {
-    vector<KuduError*> errors;
-    bool overflow;
-    session->GetPendingErrors(&errors, &overflow);
-    error_count += static_cast<int64_t>(errors.size());
-
-    cerr << "\nErrors occurred during insertion:" << "\n";
-    int displayed_errors = 0;
-    for (const auto* error : errors) {
-      if (displayed_errors < 10) {  // Only show first 10 errors
-        cerr << "  - " << error->status().ToString() << "\n";
-        displayed_errors++;
+    if (!line.empty()) {
+      rows_read++;
+      if (rows_read % kProgressInterval == 0) {
+        report_metrics();
+        if (config.num_threads == 1) {
+          out << "Processed " << rows_read << " rows...\n";
+        }
       }
-      delete error;
+
+      const size_t field_count = SplitByTab(line, &fields);
+      if (field_count != kExpectedFieldCount) {
+        cerr << log_prefix << "Warning: Line " << rows_read
+             << " has " << field_count << " fields, expected "
+             << kExpectedFieldCount << ". Skipping.\n";
+        error_count++;
+      } else {
+        unique_ptr<KuduInsert> insert;
+        KuduPartialRow* row = dry_run_row.get();
+        if (!config.dry_run) {
+          insert.reset(table->NewInsert());
+          row = insert->mutable_row();
+        }
+        const Status row_status = PopulateRow(fields, column_index_map, row);
+        if (!row_status.ok()) {
+          cerr << log_prefix << "Error parsing row " << rows_read << ": "
+               << row_status.ToString() << "\n";
+          error_count++;
+        } else if (!config.dry_run) {
+          const Status s = session->Apply(insert.release());
+          if (!s.ok()) {
+            cerr << log_prefix << "Error applying insert for row " << rows_read << ": "
+                 << s.ToString() << "\n";
+            error_count++;
+          } else {
+            rows_inserted++;
+            rows_since_flush++;
+            if (manual_flush && config.flush_interval > 0 &&
+                rows_since_flush >= config.flush_interval) {
+              KUDU_RETURN_NOT_OK(TimedFlush(session.get(), &result->flush_latencies_ms));
+              rows_since_flush = 0;
+            }
+          }
+        }
+      }
     }
 
-    if (errors.size() > 10) {
-      cerr << "  ... and " << (errors.size() - 10) << " more errors" << "\n";
-    }
-
-    if (overflow) {
-      cerr << "  - Error buffer overflowed; some errors were discarded" << "\n";
+    if (!segment.is_last) {
+      const std::streamoff position = infile.tellg();
+      if (position != -1 && position >= segment.end_offset) {
+        break;
+      }
     }
   }
 
-  if (error_count == 0) {
-    out << "\n[OK] Successfully processed " << rows_inserted << " rows\n";
+  if (!config.dry_run) {
+    // Wait for everything to be acknowledged before checking errors.
+    if (manual_flush && rows_since_flush > 0) {
+      KUDU_RETURN_NOT_OK(TimedFlush(session.get(), &result->flush_latencies_ms));
+    } else {
+      KUDU_RETURN_NOT_OK(session->Flush());
+    }
+
+    if (session->CountPendingErrors() > 0) {
+      vector<KuduError*> errors;
+      bool overflow = false;
+      session->GetPendingErrors(&errors, &overflow);
+      const auto failed = static_cast<int64_t>(errors.size());
+      // These rows were applied, so they were counted as inserted above.
+      error_count += failed;
+      rows_inserted -= failed;
+
+      cerr << "\n" << log_prefix << "Errors occurred during insertion:\n";
+      int displayed_errors = 0;
+      for (const auto* error : errors) {
+        if (displayed_errors < 10) {  // Only show first 10 errors
+          cerr << "  - " << error->status().ToString() << "\n";
+          displayed_errors++;
+        }
+        delete error;
+      }
+      if (errors.size() > 10) {
+        cerr << "  ... and " << (errors.size() - 10) << " more errors\n";
+      }
+      if (overflow) {
+        cerr << "  - Error buffer overflowed; some errors were discarded\n";
+      }
+    }
+  }
+
+  report_metrics();
+  result->rows_read = rows_read;
+  result->rows_inserted = rows_inserted;
+  result->error_count = error_count;
+  return Status::OK();
+}
+
+// Insert data from TSV file into the table
+Status InsertDataFromFile(const shared_ptr<KuduClient>& client,
+                          const AppConfig& config,
+                          IngestMetrics* metrics,
+                          IngestResult* result) {
+  ostream& out = VerboseStream();
+  out << "\nReading data from file: " << config.file_path << '\n';
+
+  vector<FileSegment> segments;
+  KUDU_RETURN_NOT_OK(BuildFileSegments(config.file_path, config.num_threads, &segments));
+
+  out << "Inserting data" << (config.dry_run ? " (dry run)" : "")
+      << " using " << segments.size() << " thread(s)...\n";
+
+  vector<IngestResult> thread_results(segments.size());
+  vector<Status> thread_status(segments.size());
+  const auto run_segment = [&](const size_t i) {
+    const string log_prefix =
+        segments.size() > 1 ? "[thread " + std::to_string(i) + "] " : "";
+    thread_status[i] = InsertSegmentFromFile(client, config, segments[i], log_prefix,
+                                             metrics, &thread_results[i]);
+  };
+
+  if (segments.size() == 1) {
+    run_segment(0);
   } else {
-    cout << "\n[WARN] Processed " << rows_inserted
-         << " rows with " << error_count << " error(s)\n";
+    vector<std::thread> threads;
+    threads.reserve(segments.size());
+    for (size_t i = 0; i < segments.size(); ++i) {
+      threads.emplace_back(run_segment, i);
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
   }
-  result.rows_read = rows_read;
-  result.rows_inserted = rows_inserted;
-  result.error_count = error_count;
 
+  for (const auto& status : thread_status) {
+    KUDU_RETURN_NOT_OK(status);
+  }
+
+  IngestResult aggregate;
+  for (const auto& thread_result : thread_results) {
+    aggregate.rows_read += thread_result.rows_read;
+    aggregate.rows_inserted += thread_result.rows_inserted;
+    aggregate.error_count += thread_result.error_count;
+    aggregate.flush_latencies_ms.insert(aggregate.flush_latencies_ms.end(),
+                                        thread_result.flush_latencies_ms.begin(),
+                                        thread_result.flush_latencies_ms.end());
+  }
+
+  const int64_t rows_ok = config.dry_run
+      ? aggregate.rows_read - aggregate.error_count
+      : aggregate.rows_inserted;
+  const char* verb = config.dry_run ? "parsed" : "inserted";
+  if (aggregate.error_count == 0) {
+    out << "\n[OK] Successfully " << verb << " " << rows_ok << " rows\n";
+  } else {
+    cout << "\n[WARN] " << rows_ok << " rows " << verb << ", "
+         << aggregate.error_count << " error(s)\n";
+  }
+  *result = std::move(aggregate);
   return Status::OK();
 }
 
@@ -512,43 +1021,70 @@ int main(const int argc, char* argv[]) {
   out << "Kudu C++ Client - Data Insertion from TSV\n";
   out << string(80, '=') << "\n\n";
   out << "TSV File: " << g_config.file_path << '\n';
-  out << "Connecting to Kudu master at: " << g_config.master_address << '\n';
+  out << "Run ID: " << g_config.run_id << '\n';
+  out << "Threads: " << g_config.num_threads
+      << ", flush mode: " << FlushModeName(g_config.flush_mode);
+  if (g_config.flush_mode == FlushMode::kManual) {
+    out << " (every " << g_config.flush_interval << " rows)";
+  }
+  out << ", buffer: " << g_config.buffer_size_mb << " MB\n";
 
-  // Create Kudu client
+  unique_ptr<IngestMetrics> metrics;
+  Status s = StartMetrics(g_config, &metrics);
+  if (!s.ok()) {
+    cerr << "Error starting metrics: " << s.ToString() << "\n";
+    return 1;
+  }
+  if (g_config.metrics_port > 0) {
+    out << "Metrics endpoint: http://localhost:" << g_config.metrics_port << "/metrics\n";
+  }
+  if (!g_config.metrics_push_gateway.empty()) {
+    out << "Metrics push gateway: " << g_config.metrics_push_gateway
+        << " (job=" << g_config.metrics_push_job << ")\n";
+  }
+
   shared_ptr<KuduClient> client;
-  Status s = KuduClientBuilder()
-    .add_master_server_addr(g_config.master_address)
-    .Build(&client);
+  if (g_config.dry_run) {
+    out << "Dry run: parsing TSV without writing to Kudu\n";
+  } else {
+    out << "Connecting to Kudu master at: " << g_config.master_address << '\n';
+    s = KuduClientBuilder()
+      .add_master_server_addr(g_config.master_address)
+      .Build(&client);
+    if (!s.ok()) {
+      cerr << "Error creating Kudu client: " << s.ToString() << "\n";
+      return 1;
+    }
+    out << "[OK] Connected to Kudu master\n\n";
 
-  if (!s.ok()) {
-    cerr << "Error creating Kudu client: " << s.ToString() << "\n";
-    return 1;
+    s = CreateTable(client);
+    if (!s.ok()) {
+      cerr << "Error creating table: " << s.ToString() << "\n";
+      return 1;
+    }
   }
 
-  out << "[OK] Connected to Kudu master\n\n";
+  const auto start_time = std::chrono::steady_clock::now();
 
-  // Create the table
-  s = CreateTable(client);
-  if (!s.ok()) {
-    cerr << "Error creating table: " << s.ToString() << "\n";
-    return 1;
-  }
-
-  // Start timer
-  const auto start_time = std::chrono::high_resolution_clock::now();
-
-  // Insert data from file
   IngestResult ingest_result;
-  s = InsertDataFromFile(client, g_config.file_path, ingest_result);
+  s = InsertDataFromFile(client, g_config, metrics.get(), &ingest_result);
   if (!s.ok()) {
     cerr << "Error inserting data: " << s.ToString() << "\n";
     return 1;
   }
 
-  // Stop timer and calculate duration
-  const auto end_time = std::chrono::high_resolution_clock::now();
-  const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
-  const double seconds = duration.count() / 1000.0;
+  const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start_time;
+  const double seconds = elapsed.count();
+  const int64_t rows_done = g_config.dry_run ? ingest_result.rows_read
+                                             : ingest_result.rows_inserted;
+  const double rows_per_second =
+      seconds > 0.0 ? static_cast<double>(rows_done) / seconds : 0.0;
+  if (metrics) {
+    metrics->elapsed_seconds->Set(seconds);
+    metrics->rows_per_second->Set(rows_per_second);
+  }
+  WriteMetricsSummary(g_config.metrics_output_path, ingest_result, seconds, rows_per_second);
+  PushMetrics(metrics.get(), g_config);
 
   out << '\n';
   out << string(80, '=') << '\n';
@@ -560,6 +1096,11 @@ int main(const int argc, char* argv[]) {
   }
   out << "Time taken: " << seconds << " seconds\n";
   out << string(80, '=') << "\n\n";
+
+  // Printed even with --quiet: the Makefile reads the last JSON line.
+  cout << BuildJsonSummary(ingest_result, seconds, rows_per_second, false) << std::endl;
+
+  KeepMetricsAlive(g_config);
 
   return ingest_result.error_count == 0 ? 0 : 1;
 }
